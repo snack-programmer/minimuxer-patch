@@ -28,6 +28,9 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
     var pairingFileType: PairingProtocol { get }
     var pairingFileData: Data? { get }
     var pairingDataDict: [String: any Sendable]? { get }
+    /// Direct Lockdown reaches the device through its local usbmuxd relay, so
+    /// DDI operations must not require a separately discovered device IP.
+    var requiresReachableEndpoint: Bool { get }
 
     func getPort(for protocolType: PairingProtocol) -> UInt16
     func setPort(_ port: UInt16, for protocolType: PairingProtocol)
@@ -41,8 +44,10 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
     func getLockdownValue(key: String) async throws -> String
 
     func isDDIMounted() async throws -> Bool
+    func isDDIMounted(variant: DDIVariant) async throws -> Bool
     func mountDeveloperImage(image: Data, signature: Data) async throws
     func mountPersonalizedDdi(image: Data, trustcache: Data, manifest: Data) async throws
+    func mountCryptexDdi(directoryPath: String) async throws
 
     func installProvisioningProfile(profile: Data) async throws
     func removeProvisioningProfile(id: String) async throws
@@ -84,6 +89,19 @@ public protocol DeviceGatewayAPI: AnyObject, Sendable {
 }
 
 public extension DeviceGatewayAPI {
+    var requiresReachableEndpoint: Bool { true }
+
+    func isDDIMounted(variant: DDIVariant) async throws -> Bool {
+        if variant.usesCryptex {
+            return false
+        }
+        return try await isDDIMounted()
+    }
+
+    func mountCryptexDdi(directoryPath: String) async throws {
+        throw DeviceGatewayError(.unsupportedOperation, reason: "Cryptex DDI mounting")
+    }
+
     func start(pairingFileContent: String, preferred: PairingProtocol? = nil) async throws {
         try await start(pairingFileContent: pairingFileContent, preferred: preferred)
     }

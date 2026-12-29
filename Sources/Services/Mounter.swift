@@ -27,76 +27,98 @@ final internal class Mounter {
 
     @discardableResult
     @concurrent func mount(docsPath: String) async throws -> Bool {
-
-        let path = docsPath.hasPrefix("file://") ? String(docsPath.dropFirst(7)) : docsPath
-        let dmgDocsPath = (path.hasSuffix("/") ? String(path.dropLast()) : path) + "/DMG"
-        try? FileManager.default.createDirectory(atPath: dmgDocsPath, withIntermediateDirectories: true)
-
-
-        // Prerequisite: device must be reachable
-        guard (try? await self.endpoint.ip()) != nil else {
-            debugLog("[minimuxer] mounter: device IP not available")
-            throw MinimuxerError.noDevice("Reachable device IP not found")
+        // Direct Lockdown reaches the device through its usbmuxd relay, so the
+        // normal remote-endpoint IP is intentionally empty in that mode.
+        if gateway.requiresReachableEndpoint {
+            guard (try? await self.endpoint.ip()) != nil else {
+                debugLog("[minimuxer] mounter: device IP not available")
+                throw MinimuxerError.noDevice("Reachable device IP not found")
+            }
         }
 
-        let isDDIMounted = try await self.gateway.isDDIMounted()
-        if isDDIMounted {
-            verboseLog("[minimuxer] mounter: DeveloperDiskImage is already mounted. Bypassing mount.")
+        let path = docsPath.hasPrefix("file://") ? String(docsPath.dropFirst(7)) : docsPath
+        let documentsPath = path.hasSuffix("/") ? String(path.dropLast()) : path
+        let dmgDocsPath = documentsPath + "/DMG"
+
+        let versionString = try await gateway.getLockdownValue(key: "ProductVersion")
+        let version = try parseVersion(versionString)
+
+        if version.major < 17 {
+            try? FileManager.default.createDirectory(atPath: dmgDocsPath, withIntermediateDirectories: true)
+            if try await gateway.isDDIMounted() {
+                verboseLog("[minimuxer] mounter: DeveloperDiskImage is already mounted. Bypassing mount.")
+                return false
+            }
+            try await performPre17Mount(iosVersion: versionString, dmgDocsPath: dmgDocsPath)
+            return true
+        }
+
+        let productType = try await gateway.getLockdownValue(key: "ProductType")
+        guard let variant = DDIVariant(
+            productType: productType,
+            majorVersion: version.major,
+            minorVersion: version.minor
+        ) else {
+            throw MinimuxerError.mount(
+                protocol: gateway.pairingFileType,
+                reason: "Unsupported DDI device type '\(productType)'"
+            )
+        }
+        debugLog("[minimuxer] mounter: target \(variant.rawValue) (\(variant.usesCryptex ? "cryptex" : "personalized")) on iOS \(versionString)")
+
+        if try await gateway.isDDIMounted(variant: variant) {
+            verboseLog("[minimuxer] mounter: the matching DeveloperDiskImage is already mounted. Bypassing mount.")
             return false
         }
 
-        // For lockdown path, fetch iOS version to dispatch pre-17 vs post-17
-        var major = 17
-        var versionStr: String? = nil
-        if gateway.pairingFileType == .lockdown {
-            let v = try await self.gateway.getLockdownValue(key: "ProductVersion")
-            guard let firstComponent = v.split(separator: ".").first,
-                  let parsedMajor = Int(firstComponent) else 
-            {
-                debugLog("[minimuxer] mounter: failed to parse major iOS version from ProductVersion '\(v)'")
-                throw MinimuxerError.invalidProductVersion(v)
+        let directory = try await DDIFileStore(docsPath: docsPath).withFiles(for: variant)
+        do {
+            if variant.usesCryptex {
+                debugLog("[minimuxer] mounter: installing Cryptex DDI from \(directory.path)")
+                try await gateway.mountCryptexDdi(directoryPath: directory.path)
+            } else {
+                let (imageData, trustcacheData, manifestData) = try loadPersonalizedImage(from: directory)
+                debugLog(
+                    "[minimuxer] Mounting DDI " +
+                    "(image=\(imageData.count) bytes, " +
+                    "trustcache=\(trustcacheData.count) bytes, " +
+                    "manifest=\(manifestData.count) bytes)"
+                )
+                try await gateway.mountPersonalizedDdi(
+                    image: imageData,
+                    trustcache: trustcacheData,
+                    manifest: manifestData
+                )
             }
-            versionStr = v
-            major = parsedMajor
+        } catch {
+            // A mount can report an error after the image was actually
+            // installed; verify the device state before failing.
+            if (try? await gateway.isDDIMounted(variant: variant)) == true {
+                verboseLog("[minimuxer] mounter: mount reported an error but the DDI is now mounted")
+            } else {
+                throw error
+            }
         }
 
-        try await performMount(major: major, iosVersion: versionStr, dmgDocsPath: dmgDocsPath)
+        verboseLog("[minimuxer] mounter: DDI mounted successfully")
         return true
     }
 
-    private func performMount(major: Int, iosVersion: String?, dmgDocsPath: String) async throws {
-        if major < 17, let iosVersion {
-            // Pre-17: lockdown only — load DMG + signature, mount via imagemounter
-            let (dmgData, sigData) = try loadPre17Image(iosVersion: iosVersion, dmgDocsPath: dmgDocsPath)
-            verboseLog("[minimuxer] Uploading and mounting image (dmg=\(dmgData.count) bytes, sig=\(sigData.count) bytes)...")
-            try await self.gateway.mountDeveloperImage(image: dmgData, signature: sigData)
-            verboseLog("[minimuxer] Successfully mounted the image")
-        } else {
-            // Post-17: both RP and lockdown use mountPersonalizedDdi.
-            // IdeviceGateway handles the RP vs lockdown distinction internally.
-            let (imageData, trustcacheData, manifestData) = try loadPost17Image(dmgDocsPath: dmgDocsPath)
-            debugLog(
-                "[minimuxer] Mounting DDI " +
-                "(image=\(imageData.count) bytes, " +
-                "trustcache=\(trustcacheData.count) bytes, " +
-                "manifest=\(manifestData.count) bytes)"
-            )
-            try await self.gateway.mountPersonalizedDdi(image: imageData, trustcache: trustcacheData, manifest: manifestData)
-            verboseLog("[minimuxer] DDI mounted successfully")
+    private func parseVersion(_ versionString: String) throws -> (major: Int, minor: Int) {
+        let components = versionString.split(separator: ".", omittingEmptySubsequences: false)
+        guard let major = components.first.flatMap({ Int($0) }) else {
+            debugLog("[minimuxer] mounter: failed to parse major iOS version from ProductVersion '\(versionString)'")
+            throw MinimuxerError.invalidProductVersion(versionString)
         }
+        let minor = components.count > 1 ? (Int(components[1]) ?? 0) : 0
+        return (major, minor)
     }
 
-    private func getOrDownload(url: URL, localURL: URL) throws -> Data {
-        if FileManager.default.fileExists(atPath: localURL.path) {
-            return try Data(contentsOf: localURL)
-        }
-        verboseLog("[minimuxer] Downloading \(localURL.lastPathComponent)...")
-        guard let data = try? Data(contentsOf: url) else {
-            debugLog("[minimuxer] ERROR: Failed to download \(localURL.lastPathComponent)")
-            throw MinimuxerError.downloadImage("Failed to download file from \(url.absoluteString)")
-        }
-        try data.write(to: localURL)
-        return data
+    private func performPre17Mount(iosVersion: String, dmgDocsPath: String) async throws {
+        let (dmgData, sigData) = try loadPre17Image(iosVersion: iosVersion, dmgDocsPath: dmgDocsPath)
+        verboseLog("[minimuxer] Uploading and mounting image (dmg=\(dmgData.count) bytes, sig=\(sigData.count) bytes)...")
+        try await self.gateway.mountDeveloperImage(image: dmgData, signature: sigData)
+        verboseLog("[minimuxer] Successfully mounted the image")
     }
 
     private func loadPre17Image(iosVersion: String, dmgDocsPath: String) throws -> (Data, Data) {
@@ -155,20 +177,24 @@ final internal class Mounter {
         return (dmgData, sigData)
     }
 
-    private func loadPost17Image(dmgDocsPath: String) throws -> (Data, Data, Data) {
-        let dir = URL(fileURLWithPath: dmgDocsPath)
-        guard let imgURL = URL(string: MinimuxerConstants.ddiImageURL),
-              let tcURL = URL(string: MinimuxerConstants.ddiTrustcacheURL),
-              let mftURL = URL(string: MinimuxerConstants.ddiManifestURL) else 
-        {
-            debugLog("[minimuxer] ERROR: Invalid post-17 DDI URLs configured")
-            throw MinimuxerError.downloadImage("Invalid post-17 DDI URLs configured")
+    private func loadPersonalizedImage(from directory: URL) throws -> (Data, Data, Data) {
+        let imageURL = directory.appendingPathComponent("Image.dmg")
+        let trustcacheURL = directory.appendingPathComponent("Image.dmg.trustcache")
+        let manifestURL = directory.appendingPathComponent("BuildManifest.plist")
+
+        for url in [imageURL, trustcacheURL, manifestURL] {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw MinimuxerError.mount(
+                    protocol: gateway.pairingFileType,
+                    reason: "Cached DDI is missing \(url.lastPathComponent)"
+                )
+            }
         }
 
-        let imageData = try getOrDownload(url: imgURL, localURL: dir.appendingPathComponent("Image.dmg"))
-        let trustcacheData = try getOrDownload(url: tcURL, localURL: dir.appendingPathComponent("Image.dmg.trustcache"))
-        let manifestData = try getOrDownload(url: mftURL, localURL: dir.appendingPathComponent("BuildManifest.plist"))
-
-        return (imageData, trustcacheData, manifestData)
+        return (
+            try Data(contentsOf: imageURL),
+            try Data(contentsOf: trustcacheURL),
+            try Data(contentsOf: manifestURL)
+        )
     }
 }
