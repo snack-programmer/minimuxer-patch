@@ -338,32 +338,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             : try makeTcpProvider(purpose: "ensureLockdownRSDConnection")
         defer { idevice_provider_free(provider) }
 
-        // iOS tears down CoreDeviceProxy's tunnel shortly after the Lockdown
-        // heartbeat stops answering. Connect the heartbeat before the proxy.
-        if lockdownRSDHeartbeat?.isAnswering != true {
-            lockdownRSDHeartbeat?.stop()
-            lockdownRSDHeartbeat = nil
-
-            var heartbeatClient: OpaquePointer? = nil
-            let heartbeatError = heartbeat_connect(provider, &heartbeatClient)
-            if let heartbeatError {
-                let message = getErrorMessage(from: heartbeatError)
-                let code = heartbeatError.pointee.code
-                let subCode = heartbeatError.pointee.sub_code
-                idevice_error_free(heartbeatError)
-                debugLog("[IdeviceGateway] ensureLockdownRSDConnection() heartbeat_connect failed: [\(code)/\(subCode)] \(message); continuing without heartbeat")
-            } else if let heartbeatClient {
-                let heartbeat = LockdownRSDHeartbeat(client: heartbeatClient)
-                lockdownRSDHeartbeat = heartbeat
-                if heartbeat.waitUntilAnswered(timeout: 5) {
-                    verboseLog("[IdeviceGateway] ensureLockdownRSDConnection() heartbeat is answering")
-                } else {
-                    debugLog("[IdeviceGateway] ensureLockdownRSDConnection() heartbeat has not answered yet; continuing")
-                }
-            }
-        } else {
-            verboseLog("[IdeviceGateway] ensureLockdownRSDConnection() reusing active heartbeat")
-        }
+        ensureLockdownHeartbeat(provider: provider, purpose: "ensureLockdownRSDConnection")
 
         var proxy: OpaquePointer? = nil
         let proxyError = core_device_proxy_connect(provider, &proxy)
@@ -696,6 +671,38 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         return provider
     }
 
+    /// Keeps `com.apple.mobile.heartbeat` answering for the lifetime of the
+    /// gateway. iOS closes services started over a network-style lockdown
+    /// connection shortly after their TLS handshake when no heartbeat is
+    /// answering. Direct Lockdown reaches lockdownd through the device's own
+    /// link address, so every service connection it opens needs this.
+    private func ensureLockdownHeartbeat(provider: OpaquePointer, purpose: String) {
+        if lockdownRSDHeartbeat?.isAnswering == true {
+            verboseLog("[IdeviceGateway] \(purpose) reusing active heartbeat")
+            return
+        }
+        lockdownRSDHeartbeat?.stop()
+        lockdownRSDHeartbeat = nil
+
+        var heartbeatClient: OpaquePointer? = nil
+        let heartbeatError = heartbeat_connect(provider, &heartbeatClient)
+        if let heartbeatError {
+            let message = getErrorMessage(from: heartbeatError)
+            let code = heartbeatError.pointee.code
+            let subCode = heartbeatError.pointee.sub_code
+            idevice_error_free(heartbeatError)
+            debugLog("[IdeviceGateway] \(purpose) heartbeat_connect failed: [\(code)/\(subCode)] \(message); continuing without heartbeat")
+        } else if let heartbeatClient {
+            let heartbeat = LockdownRSDHeartbeat(client: heartbeatClient)
+            lockdownRSDHeartbeat = heartbeat
+            if heartbeat.waitUntilAnswered(timeout: 5) {
+                verboseLog("[IdeviceGateway] \(purpose) heartbeat is answering")
+            } else {
+                debugLog("[IdeviceGateway] \(purpose) heartbeat has not answered yet; continuing")
+            }
+        }
+    }
+
     private func performWithUsbmuxdService<T>(
         connect: @escaping (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
         cleanup: @escaping (OpaquePointer?) -> Void,
@@ -710,6 +717,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             if let ptr = providerToFree {
                 idevice_provider_free(ptr)
             }
+        }
+
+        if usesDirectLockdownUsbmuxd && serviceName != "heartbeat" {
+            ensureLockdownHeartbeat(provider: provider, purpose: "performWithUsbmuxdService(\(serviceName))")
         }
 
         var client: OpaquePointer? = nil
