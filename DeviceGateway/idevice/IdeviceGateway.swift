@@ -83,6 +83,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
     private var lockdownRSDHeartbeat: LockdownRSDHeartbeat? = nil
+    private let heartbeatStateLock = NSLock()
 
     public override init() {
         try! super.init()
@@ -94,8 +95,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     public override func cleanup() {
         debugLog("[IdeviceGateway] cleanup() called")
-        lockdownRSDHeartbeat?.stop()
-        lockdownRSDHeartbeat = nil
+        stopLockdownHeartbeat(reason: "cleanup")
         if let pairingFile = self.pairingFile {
             verboseLog("[IdeviceGateway] cleanup() freeing pairingFile")
             if pairingFileType == .rppairing {
@@ -119,6 +119,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     public override func invalidateConnection() {
         debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
+        stopLockdownHeartbeat(reason: "invalidateConnection")
         if let handshake = handshake {
             rsd_handshake_free(handshake)
             self.handshake = nil
@@ -338,7 +339,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             : try makeTcpProvider(purpose: "ensureLockdownRSDConnection")
         defer { idevice_provider_free(provider) }
 
-        ensureLockdownHeartbeat(provider: provider, purpose: "ensureLockdownRSDConnection")
+        try ensureLockdownHeartbeat(provider: provider, purpose: "ensureLockdownRSDConnection")
 
         var proxy: OpaquePointer? = nil
         let proxyError = core_device_proxy_connect(provider, &proxy)
@@ -676,13 +677,32 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     /// connection shortly after their TLS handshake when no heartbeat is
     /// answering. Direct Lockdown reaches lockdownd through the device's own
     /// link address, so every service connection it opens needs this.
-    private func ensureLockdownHeartbeat(provider: OpaquePointer, purpose: String) {
-        if lockdownRSDHeartbeat?.isAnswering == true {
+    private func stopLockdownHeartbeat(reason: String) {
+        heartbeatStateLock.lock()
+        let heartbeat = lockdownRSDHeartbeat
+        lockdownRSDHeartbeat = nil
+        heartbeatStateLock.unlock()
+
+        heartbeat?.stop()
+        if heartbeat != nil {
+            debugLog("[IdeviceGateway] Lockdown heartbeat stopped (\(reason))")
+        }
+    }
+
+    private func ensureLockdownHeartbeat(provider: OpaquePointer, purpose: String) throws {
+        heartbeatStateLock.lock()
+        defer { heartbeatStateLock.unlock() }
+
+        if let heartbeat = lockdownRSDHeartbeat, heartbeat.isAnswering {
             verboseLog("[IdeviceGateway] \(purpose) reusing active heartbeat")
             return
         }
-        lockdownRSDHeartbeat?.stop()
-        lockdownRSDHeartbeat = nil
+
+        if let previous = lockdownRSDHeartbeat {
+            debugLog("[IdeviceGateway] \(purpose) replacing non-answering heartbeat")
+            previous.stop()
+            lockdownRSDHeartbeat = nil
+        }
 
         var heartbeatClient: OpaquePointer? = nil
         let heartbeatError = heartbeat_connect(provider, &heartbeatClient)
@@ -691,16 +711,23 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             let code = heartbeatError.pointee.code
             let subCode = heartbeatError.pointee.sub_code
             idevice_error_free(heartbeatError)
-            debugLog("[IdeviceGateway] \(purpose) heartbeat_connect failed: [\(code)/\(subCode)] \(message); continuing without heartbeat")
-        } else if let heartbeatClient {
-            let heartbeat = LockdownRSDHeartbeat(client: heartbeatClient)
-            lockdownRSDHeartbeat = heartbeat
-            if heartbeat.waitUntilAnswered(timeout: 5) {
-                verboseLog("[IdeviceGateway] \(purpose) heartbeat is answering")
-            } else {
-                debugLog("[IdeviceGateway] \(purpose) heartbeat has not answered yet; continuing")
-            }
+            debugLog("[IdeviceGateway] \(purpose) heartbeat_connect failed: [\(code)/\(subCode)] \(message)")
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to establish lockdown heartbeat: [\(code)/\(subCode)] \(message)")
         }
+        guard let heartbeatClient else {
+            debugLog("[IdeviceGateway] \(purpose) heartbeat_connect returned nil client")
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to establish lockdown heartbeat: client was nil")
+        }
+
+        let heartbeat = LockdownRSDHeartbeat(client: heartbeatClient)
+        guard heartbeat.waitUntilAnswered(timeout: 5) else {
+            heartbeat.stop()
+            debugLog("[IdeviceGateway] \(purpose) heartbeat did not answer within 5s")
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to establish lockdown heartbeat: no Marco received within 5s")
+        }
+
+        lockdownRSDHeartbeat = heartbeat
+        verboseLog("[IdeviceGateway] \(purpose) heartbeat is answering")
     }
 
     private func performWithUsbmuxdService<T>(
@@ -720,7 +747,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
 
         if usesDirectLockdownUsbmuxd && serviceName != "heartbeat" {
-            ensureLockdownHeartbeat(provider: provider, purpose: "performWithUsbmuxdService(\(serviceName))")
+            try ensureLockdownHeartbeat(provider: provider, purpose: "performWithUsbmuxdService(\(serviceName))")
         }
 
         var client: OpaquePointer? = nil
