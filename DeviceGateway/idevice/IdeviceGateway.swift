@@ -680,10 +680,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private func stopLockdownHeartbeat(reason: String) {
         heartbeatStateLock.lock()
         let heartbeat = lockdownRSDHeartbeat
+        heartbeat?.stop()
         lockdownRSDHeartbeat = nil
         heartbeatStateLock.unlock()
 
-        heartbeat?.stop()
         if heartbeat != nil {
             debugLog("[IdeviceGateway] Lockdown heartbeat stopped (\(reason))")
         }
@@ -720,10 +720,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
 
         let heartbeat = LockdownRSDHeartbeat(client: heartbeatClient)
-        guard heartbeat.waitUntilAnswered(timeout: 5) else {
+        guard heartbeat.waitUntilAnswered(timeout: 5), heartbeat.isAnswering else {
             heartbeat.stop()
-            debugLog("[IdeviceGateway] \(purpose) heartbeat did not answer within 5s")
-            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to establish lockdown heartbeat: no Marco received within 5s")
+            debugLog("[IdeviceGateway] \(purpose) heartbeat did not remain answering within 5s")
+            throw IdeviceGatewayError(.connectionFailed, reason: "Failed to establish lockdown heartbeat: no active Marco exchange within 5s")
         }
 
         lockdownRSDHeartbeat = heartbeat
@@ -1028,7 +1028,11 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         guard let options = plist_new_dict() else {
             throw IdeviceGatewayError(.serviceError, reason: "Failed to create Developer install options")
         }
-        plist_dict_set_item(options, "PackageType", plist_new_string("Developer"))
+        guard let packageType = plist_new_string("Developer") else {
+            plist_free(options)
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to create Developer package type option")
+        }
+        plist_dict_set_item(options, "PackageType", packageType)
         return options
     }
 
