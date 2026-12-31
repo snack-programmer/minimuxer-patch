@@ -997,6 +997,14 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
     }
 
+    private func makeDeveloperInstallOptions() throws -> plist_t {
+        guard let options = plist_new_dict() else {
+            throw IdeviceGatewayError(.serviceError, reason: "Failed to create Developer install options")
+        }
+        plist_dict_set_item(options, "PackageType", plist_new_string("Developer"))
+        return options
+    }
+
     private func syncInstallIpa(bundleId: String) throws {
         debugLog("[IdeviceGateway] installIpa() called, bundleId: \(bundleId)")
         try verifyInitialized()
@@ -1009,7 +1017,11 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             let path = "PublicStaging/\(bundleId)/app.ipa"
             try path.withCString { pathPtr in
                 verboseLog("[IdeviceGateway] installIpa() calling installation_proxy_install for path: \(path)")
-                let installErr = installation_proxy_install(client, pathPtr, nil)
+                let options = try makeDeveloperInstallOptions()
+                defer { plist_free(options) }
+                debugLog("[IdeviceGateway] installIpa() using ClientOptions PackageType=Developer")
+
+                let installErr = installation_proxy_install(client, pathPtr, options)
                 if let installErr = installErr {
                     let msg = self.getErrorMessage(from: installErr)
                     debugLog("[IdeviceGateway] installIpa() installation_proxy_install failed: \(msg)")
@@ -1113,9 +1125,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             let path = "\(MinimuxerConstants.pkgPath)/\(bundleId)/\(appName)"
             try path.withCString { pathPtr in
                 verboseLog("[IdeviceGateway] installAppBundle() calling installation_proxy_install for path: \(path)")
-                let options = plist_new_dict()
+                let options = try makeDeveloperInstallOptions()
                 defer { plist_free(options) }
-                plist_dict_set_item(options, "PackageType", plist_new_string("Developer"))
+                debugLog("[IdeviceGateway] installAppBundle() using ClientOptions PackageType=Developer")
 
                 let installErr = installation_proxy_install(client, pathPtr, options)
                 if let installErr = installErr {
